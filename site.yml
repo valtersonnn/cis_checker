@@ -1,0 +1,350 @@
+---
+# site.yml — Ansible-плейбук для эксперимента CIS Controls v8.
+#
+# Теги:
+#   weaken   — намеренное ослабление (сценарий S1)
+#   s2       — только SSH + firewall hardening (сценарий S2)
+#   harden   — все задачи hardening (сценарий S3)
+#   ig1/ig2  — совпадают с --ig в cis_checker.py, чтобы измеряемое
+#              и настраиваемое множество контролей совпадало
+#   <id>     — тег конкретного контроля (ssh-01, net-01, ...) для точечного запуска
+#
+# ВАЖНО: подключайтесь обычным пользователем с доступом по ключу
+# (ssh-copy-id) и become: true для sudo. Если подключаться под root —
+# harden-задачи по SSH (PasswordAuthentication no) заблокируют доступ
+# при следующем подключении.
+#
+# Требуется коллекция ansible.posix (модули mount, sysctl):
+#   ansible-galaxy collection install ansible.posix
+# (идёт в комплекте, если ставили пакет "ansible", а не только "ansible-core")
+#
+# Запуск:
+#   ansible-playbook -i inventory.ini site.yml --tags weaken   # S1
+#   ansible-playbook -i inventory.ini site.yml --tags s2       # S2
+#   ansible-playbook -i inventory.ini site.yml --tags harden   # S3
+#   ansible-playbook -i inventory.ini site.yml --tags harden -e run_updates=true   # S3 + apt/dnf upgrade
+#
+# НЕ покрыто playbook-действием (только детектируется чекером — контроль
+# либо структурный факт, либо решение слишком специфично для системы):
+#   ACC-02 (единственный UID 0), ACC-07 (системные shell), PERM-02 (world-writable),
+#   SVC-01 (наличие опасных бинарников — деинсталляция не гарантирована),
+#   MAC-01 (PARSEC/SELinux/иное — режимы включаются вручную по ОС)
+
+- name: CIS hardening / weakening experiment
+  hosts: all
+  become: true
+
+  vars:
+    run_updates: false          # apt-get/dnf upgrade — выключено по умолчанию (см. историю про медленный NAT)
+    sysctl_file: /etc/sysctl.d/60-cis-hardening.conf
+    # На Basalt (Alt Linux) пакет openssh-server кладёт конфиг в /etc/openssh,
+    # а не в /etc/ssh, как на Debian/RHEL-семействе. Переопределяется per-host
+    # переменной sshd_config_dir в inventory (см. inventory.ini).
+    sshd_conf_dir: "{{ sshd_config_dir | default('/etc/ssh') }}"
+    sshd_config_file: "{{ sshd_conf_dir }}/sshd_config"
+    # 00- (не 99-) специально: на РЕД ОС вендор уже кладёт свои файлы с низким
+    # префиксом (01-permitrootlogin.conf, 50-redsoft.conf) — при конфликте в
+    # Include побеждает ПЕРВОЕ встреченное значение по алфавиту файлов, так что
+    # наш файл должен идти раньше любого из них, а не позже.
+    sshd_dropin: "{{ sshd_conf_dir }}/sshd_config.d/00-cis.conf"
+
+  pre_tasks:
+    - name: Проверить, что os_variant задан корректно
+      ansible.builtin.assert:
+        that: os_variant is defined and os_variant in ['astra', 'redos', 'basalt']
+        fail_msg: "Задайте hostvar os_variant=astra|redos|basalt в inventory."
+      tags: always
+
+    - name: Убедиться, что sshd_config подключает sshd_config.d/*.conf
+      ansible.builtin.lineinfile:
+        path: "{{ sshd_config_file }}"
+        line: "Include {{ sshd_conf_dir }}/sshd_config.d/*.conf"
+        insertbefore: BOF
+        create: false
+      tags: [always, ssh-01, ssh-02, ssh-03, ssh-05, ssh-06]
+
+  tasks:
+
+    # ------------------------------------------------------------------
+    # S1 — ОСЛАБЛЕНИЕ
+    # ------------------------------------------------------------------
+    - name: "WEAKEN — SSH: разрешить root и вход по паролю"
+      ansible.builtin.copy:
+        dest: "{{ sshd_dropin }}"
+        content: |
+          PermitRootLogin yes
+          PasswordAuthentication yes
+          PermitEmptyPasswords no
+        mode: "0600"
+      notify: restart sshd
+      tags: [weaken, ssh-01, ssh-02]
+
+    - name: "WEAKEN — включить лишние службы (если установлены)"
+      ansible.builtin.systemd:
+        name: "{{ item }}"
+        state: started
+        enabled: true
+      loop: [avahi-daemon, cups, rpcbind]
+      ignore_errors: true
+      tags: [weaken, svc-02]
+
+    - name: "WEAKEN — узнать активный межсетевой экран"
+      ansible.builtin.shell: |
+        set -e
+        for u in ufw firewalld nftables iptables; do
+          if systemctl is-active "$u" >/dev/null 2>&1; then echo "$u"; exit 0; fi
+        done
+        exit 0
+      register: active_fw
+      changed_when: false
+      tags: [weaken, fw-01]
+
+    - name: "WEAKEN — отключить межсетевой экран (открытые порты)"
+      ansible.builtin.systemd:
+        name: "{{ active_fw.stdout }}"
+        state: stopped
+        enabled: false
+      when: active_fw.stdout | length > 0
+      tags: [weaken, fw-01]
+
+    # ------------------------------------------------------------------
+    # S2 / S3 — SSH (входит в оба тега: s2 и harden)
+    # ------------------------------------------------------------------
+    - name: "HARDEN — SSH: SSH-01, 02, 03, 05, 06"
+      ansible.builtin.copy:
+        dest: "{{ sshd_dropin }}"
+        content: |
+          PermitRootLogin no
+          PasswordAuthentication no
+          PermitEmptyPasswords no
+          MaxAuthTries 4
+          LoginGraceTime 60
+          ClientAliveInterval 300
+          ClientAliveCountMax 3
+          X11Forwarding no
+          AllowTcpForwarding no
+        mode: "0600"
+      notify: restart sshd
+      tags: [harden, s2, ig1, ssh-01, ssh-02, ssh-03, ssh-05, ssh-06]
+
+    # ------------------------------------------------------------------
+    # S2 / S3 — межсетевой экран
+    # ------------------------------------------------------------------
+    - name: "HARDEN — firewall: Debian-семейство (ufw), если есть"
+      ansible.builtin.shell: |
+        command -v ufw >/dev/null 2>&1 || exit 0
+        ufw --force reset
+        ufw default deny incoming
+        ufw default allow outgoing
+        ufw allow 22/tcp
+        ufw --force enable
+      register: ufw_result
+      changed_when: false
+      when: os_variant in ['astra', 'basalt']
+      tags: [harden, s2, ig1, fw-01, fw-03]
+
+    - name: "HARDEN — firewall: RHEL-семейство (firewalld)"
+      when: os_variant == 'redos'
+      tags: [harden, s2, ig1, fw-01, fw-03]
+      block:
+        - name: Запустить firewalld
+          ansible.builtin.systemd:
+            name: firewalld
+            state: started
+            enabled: true
+        - name: Зона по умолчанию drop + разрешить ssh
+          ansible.builtin.shell: |
+            firewall-cmd --set-default-zone=drop
+            firewall-cmd --permanent --zone=drop --add-service=ssh
+            firewall-cmd --reload
+          changed_when: false
+
+    - name: "HARDEN — firewall: запасной вариант nftables (если нет ufw/firewalld)"
+      ansible.builtin.shell: |
+        command -v ufw >/dev/null 2>&1 && exit 0
+        command -v firewall-cmd >/dev/null 2>&1 && exit 0
+        command -v nft >/dev/null 2>&1 || exit 0
+        nft flush ruleset
+        nft add table inet filter
+        nft add chain inet filter input '{ type filter hook input priority 0 ; policy drop ; }'
+        nft add rule inet filter input ct state established,related accept
+        nft add rule inet filter input iif lo accept
+        nft add rule inet filter input tcp dport 22 accept
+      changed_when: false
+      tags: [harden, s2, ig1, fw-01, fw-03]
+
+    # ------------------------------------------------------------------
+    # S3 — остальное: файловая система, сеть, учётки, права, службы, аудит
+    # ------------------------------------------------------------------
+    - name: "HARDEN — /tmp через tmpfs с nodev,nosuid,noexec"
+      ansible.posix.mount:
+        path: /tmp
+        src: tmpfs
+        fstype: tmpfs
+        opts: "defaults,nodev,nosuid,noexec"
+        state: mounted
+      tags: [harden, ig1, fs-01]
+
+    - name: "HARDEN — /dev/shm с nodev,nosuid,noexec"
+      ansible.posix.mount:
+        path: /dev/shm
+        src: tmpfs
+        fstype: tmpfs
+        opts: "defaults,nodev,nosuid,noexec"
+        state: mounted
+      tags: [harden, ig1, fs-02]
+
+    - name: "HARDEN — файловые и сетевые sysctl-параметры"
+      ansible.posix.sysctl:
+        name: "{{ item.key }}"
+        value: "{{ item.value }}"
+        sysctl_file: "{{ sysctl_file }}"
+        reload: true
+      loop:
+        - { key: fs.suid_dumpable, value: "0" }
+        - { key: kernel.randomize_va_space, value: "2" }
+        - { key: net.ipv4.ip_forward, value: "0" }
+        - { key: net.ipv4.conf.all.send_redirects, value: "0" }
+        - { key: net.ipv4.conf.default.send_redirects, value: "0" }
+        - { key: net.ipv4.conf.all.accept_source_route, value: "0" }
+        - { key: net.ipv4.conf.default.accept_source_route, value: "0" }
+        - { key: net.ipv4.conf.all.accept_redirects, value: "0" }
+        - { key: net.ipv4.conf.default.accept_redirects, value: "0" }
+        - { key: net.ipv4.conf.all.rp_filter, value: "1" }
+        - { key: net.ipv4.tcp_syncookies, value: "1" }
+        - { key: net.ipv4.conf.all.log_martians, value: "1" }
+        - { key: net.ipv4.icmp_echo_ignore_broadcasts, value: "1" }
+      tags: [harden, ig1, fs-05, net-01, net-02, net-03, net-04]
+
+    - name: "HARDEN — проверить, загружен ли LSM yama (ptrace_scope)"
+      ansible.builtin.command: sysctl kernel.yama.ptrace_scope
+      register: yama_probe
+      changed_when: false
+      failed_when: false
+      tags: [harden, ig2, fs-06]
+
+    - name: "HARDEN — ограничить ptrace (kernel.yama.ptrace_scope)"
+      ansible.posix.sysctl:
+        name: kernel.yama.ptrace_scope
+        value: "1"
+        sysctl_file: "{{ sysctl_file }}"
+        reload: true
+      when: yama_probe.rc == 0
+      tags: [harden, ig2, fs-06]
+
+    - name: "HARDEN — срок действия паролей и umask (login.defs)"
+      ansible.builtin.lineinfile:
+        path: /etc/login.defs
+        regexp: "^{{ item.key }}\\s"
+        line: "{{ item.key }}   {{ item.value }}"
+      loop:
+        - { key: PASS_MAX_DAYS, value: "90" }
+        - { key: PASS_MIN_DAYS, value: "7" }
+        - { key: PASS_WARN_AGE, value: "14" }
+        - { key: UMASK, value: "027" }
+      tags: [harden, ig1, acc-03, acc-08]
+
+    - name: "HARDEN — права на passwd/group/shadow"
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        mode: "{{ item.mode }}"
+      loop:
+        - { path: /etc/passwd, mode: "0644" }
+        - { path: /etc/group, mode: "0644" }
+        - { path: /etc/shadow, mode: "0640" }
+      tags: [harden, ig1, perm-01]
+
+    - name: "HARDEN — отключить ненужные сетевые демоны (если установлены)"
+      ansible.builtin.systemd:
+        name: "{{ item }}"
+        state: stopped
+        enabled: false
+      loop: [avahi-daemon, cups, rpcbind, snmpd, smb, nfs-server, vsftpd]
+      ignore_errors: true
+      tags: [harden, ig2, svc-02]
+
+    - name: "HARDEN — синхронизация времени активна"
+      ansible.builtin.systemd:
+        name: "{{ item }}"
+        state: started
+        enabled: true
+      loop: [chronyd, chrony, systemd-timesyncd]
+      ignore_errors: true
+      tags: [harden, ig2, svc-04]
+
+    - name: "HARDEN — auditd активен (если установлен)"
+      ansible.builtin.systemd:
+        name: auditd
+        state: started
+        enabled: true
+      ignore_errors: true
+      tags: [harden, ig1, log-01]
+
+    - name: "HARDEN — auditd.conf: проверить наличие файла"
+      ansible.builtin.stat:
+        path: /etc/audit/auditd.conf
+      register: auditd_conf
+      tags: [harden, ig1, log-04]
+
+    - name: "HARDEN — auditd.conf: реакция на переполнение журнала"
+      ansible.builtin.lineinfile:
+        path: /etc/audit/auditd.conf
+        regexp: "^{{ item.key }}\\s*="
+        line: "{{ item.key }} = {{ item.value }}"
+      loop:
+        - { key: max_log_file_action, value: keep_logs }
+        - { key: space_left_action, value: syslog }
+      when: auditd_conf.stat.exists
+      tags: [harden, ig1, log-04]
+
+    - name: "HARDEN — постоянный журнал (journald persistent)"
+      tags: [harden, ig1, log-05]
+      block:
+        - name: Каталог /var/log/journal
+          ansible.builtin.file:
+            path: /var/log/journal
+            state: directory
+            mode: "0755"
+        - name: Storage=persistent в journald.conf
+          ansible.builtin.lineinfile:
+            path: /etc/systemd/journald.conf
+            regexp: "^#?Storage="
+            line: "Storage=persistent"
+          notify: restart journald
+
+    - name: "HARDEN — обновления безопасности (опционально: -e run_updates=true)"
+      when: run_updates | bool
+      tags: [harden, ig1, vul-02]
+      block:
+        - name: apt dist-upgrade (Astra)
+          ansible.builtin.apt:
+            upgrade: dist
+            update_cache: true
+          when: os_variant == 'astra'
+        - name: apt-get dist-upgrade (Basalt — apt-rpm, модуль apt не подходит)
+          ansible.builtin.shell: apt-get update && apt-get -y dist-upgrade
+          when: os_variant == 'basalt'
+        - name: dnf upgrade (РЕД ОС)
+          ansible.builtin.dnf:
+            name: "*"
+            state: latest
+          when: os_variant == 'redos'
+
+  post_tasks:
+    - name: Убедиться, что SSH всё ещё поднят (имя юнита ssh или sshd)
+      ansible.builtin.shell: |
+        systemctl is-active sshd 2>/dev/null || systemctl is-active ssh 2>/dev/null
+      register: ssh_alive
+      changed_when: false
+      failed_when: "'active' not in ssh_alive.stdout"
+      tags: always
+
+  handlers:
+    - name: restart sshd
+      ansible.builtin.shell: |
+        systemctl restart sshd 2>/dev/null || systemctl restart ssh
+
+    - name: restart journald
+      ansible.builtin.systemd:
+        name: systemd-journald
+        state: restarted
